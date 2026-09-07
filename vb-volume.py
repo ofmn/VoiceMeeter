@@ -7,11 +7,13 @@ import time
 import sys
 import os
 import json
+import configparser
 
 KIND_ID = 'banana'
 STRIP_INDEX = 3
 
-# Numpad scan codes (Windows)
+# Numpad scan codes (Windows). Dedicated arrow keys reuse these codes
+# (e.g. Right Arrow == Numpad 6) and must be filtered with is_keypad.
 NUMPAD_SCAN_CODES = {
     82: '0',  # Numpad 0
     79: '1',  # Numpad 1
@@ -25,6 +27,75 @@ NUMPAD_SCAN_CODES = {
     73: '9',  # Numpad 9
 }
 
+DEFAULT_HOTKEYS = {
+    'toggle_mute': 'alt+numpad0',
+    'toggle_a1': 'alt+numpad1',
+    'toggle_a2': 'alt+numpad2',
+    'gain_down': 'alt+numpad3',
+    'gain_up': 'alt+numpad6',
+}
+
+HOTKEYS_INI_TEMPLATE = """# VoiceMeeter Controller - keyboard shortcuts
+# Read once at startup. Restart the program after you edit this file.
+#
+# Format:  action = modifiers+key
+# Example: gain_up = alt+numpad6
+#
+# How to write a shortcut
+# -----------------------
+# Join keys with +  (spaces are optional)
+#
+# Modifiers:  alt   ctrl   shift   win
+#
+# Keys:
+#   numpad0 ... numpad9     numpad only — does NOT match arrow keys
+#   right left up down      dedicated arrow keys — does NOT match numpad
+#   pageup pagedown home end insert delete
+#   a-z   0-9   f1-f12   space   enter   tab   backspace
+#
+# Disable an action:   gain_up = none
+#
+# Examples:
+#   alt+numpad6
+#   alt+right
+#   ctrl+shift+up
+#   ctrl+alt+pageup
+#
+# If this file sits next to vb-volume.exe / vb-volume.py it is used first.
+# Otherwise it lives in:  %USERPROFILE%\\.voicemeeter-controller\\hotkeys.ini
+
+[hotkeys]
+toggle_mute = alt+numpad0
+toggle_a1   = alt+numpad1
+toggle_a2   = alt+numpad2
+gain_down   = alt+numpad3
+gain_up     = alt+numpad6
+"""
+
+MODIFIER_NAMES = ('alt', 'ctrl', 'shift', 'win')
+DISABLED_HOTKEY_VALUES = {'', 'none', 'off', 'disabled'}
+
+# Aliases after spaces are stripped: "numpad 6" -> "numpad6", "page up" -> "pageup"
+NUMPAD_KEY_ALIASES = {}
+for _digit in '0123456789':
+    NUMPAD_KEY_ALIASES[f'numpad{_digit}'] = _digit
+    NUMPAD_KEY_ALIASES[f'num{_digit}'] = _digit
+    NUMPAD_KEY_ALIASES[f'kp{_digit}'] = _digit
+
+NAMED_KEY_ALIASES = {
+    'rightarrow': 'right',
+    'leftarrow': 'left',
+    'uparrow': 'up',
+    'downarrow': 'down',
+    'pgup': 'pageup',
+    'pgdn': 'pagedown',
+    'pgdown': 'pagedown',
+    'esc': 'esc',
+    'escape': 'esc',
+    'return': 'enter',
+    'windows': 'win',
+}
+
 
 def resource_path(relative_path):
     """Get absolute path to resource, works for dev and for PyInstaller"""
@@ -36,17 +107,158 @@ def resource_path(relative_path):
     return os.path.join(base_path, relative_path)
 
 
-def get_settings_path():
-    """Get path for settings file in user directory"""
-    # Use user's home directory for persistent storage
-    home_dir = os.path.expanduser("~")
-    settings_dir = os.path.join(home_dir, ".voicemeeter-controller")
-    
-    # Create directory if it doesn't exist
+def get_settings_dir():
+    """User directory for persistent settings and hotkey config"""
+    settings_dir = os.path.join(os.path.expanduser("~"), ".voicemeeter-controller")
     if not os.path.exists(settings_dir):
         os.makedirs(settings_dir)
-    
-    return os.path.join(settings_dir, "settings.json")
+    return settings_dir
+
+
+def get_settings_path():
+    """Get path for settings file in user directory"""
+    return os.path.join(get_settings_dir(), "settings.json")
+
+
+def get_app_dir():
+    """Directory of the exe (frozen) or this script (dev). Not the PyInstaller temp folder."""
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(sys.executable)
+    return os.path.abspath(os.path.dirname(__file__))
+
+
+def get_hotkeys_path():
+    """Prefer hotkeys.ini next to the program; otherwise the user settings folder."""
+    local_path = os.path.join(get_app_dir(), "hotkeys.ini")
+    if os.path.exists(local_path):
+        return local_path
+    return os.path.join(get_settings_dir(), "hotkeys.ini")
+
+
+def normalize_key_token(token):
+    """Lowercase a key name and strip spaces: 'Page Up' -> 'pageup'."""
+    return ''.join(token.lower().split())
+
+
+def _modifier_is_pressed(name):
+    """Safe is_pressed check; unknown names must not break every hotkey."""
+    aliases = {
+        'alt': ('alt',),
+        'ctrl': ('ctrl', 'control'),
+        'shift': ('shift',),
+        'win': ('windows', 'left windows', 'right windows'),
+    }
+    for alias in aliases.get(name, (name,)):
+        try:
+            if keyboard.is_pressed(alias):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def parse_hotkey_string(hotkey_string):
+    """Parse 'alt+numpad6' into (modifiers set, key token) or None if disabled/invalid."""
+    parts = [normalize_key_token(part) for part in hotkey_string.split('+') if part.strip()]
+    if not parts:
+        return None
+
+    joined = ''.join(parts)
+    if joined in DISABLED_HOTKEY_VALUES:
+        return None
+
+    modifiers = set()
+    key = None
+    for part in parts:
+        if part in MODIFIER_NAMES or part == 'control':
+            modifiers.add('ctrl' if part == 'control' else part)
+        elif part in ('windows',):
+            modifiers.add('win')
+        else:
+            if key is not None:
+                print(f"Invalid hotkey '{hotkey_string}': more than one non-modifier key")
+                return None
+            key = NAMED_KEY_ALIASES.get(part, part)
+
+    if key is None:
+        print(f"Invalid hotkey '{hotkey_string}': missing a key after modifiers")
+        return None
+
+    return modifiers, key
+
+
+class HotkeyBinding:
+    """One parsed shortcut. numpadN never matches dedicated arrow keys and vice versa."""
+
+    def __init__(self, modifiers, key):
+        self.modifiers = modifiers
+        self.key = key
+        self.numpad_digit = NUMPAD_KEY_ALIASES.get(key)
+        self.display = '+'.join(sorted(modifiers) + [key]) if modifiers else key
+
+    def modifiers_pressed(self):
+        return all(
+            _modifier_is_pressed(name) == (name in self.modifiers)
+            for name in MODIFIER_NAMES
+        )
+
+    def matches(self, event):
+        if not self.modifiers_pressed():
+            return False
+
+        if self.numpad_digit is not None:
+            # Numpad 6 and Right Arrow share scan code 77; is_keypad tells them apart.
+            if event.scan_code not in NUMPAD_SCAN_CODES:
+                return False
+            if NUMPAD_SCAN_CODES[event.scan_code] != self.numpad_digit:
+                return False
+            return event.is_keypad is not False
+
+        name = normalize_key_token(event.name or '')
+        name = NAMED_KEY_ALIASES.get(name, name)
+        if name != self.key:
+            return False
+        # Dedicated arrows / nav keys must not fire for the matching numpad key
+        if self.key in ('right', 'left', 'up', 'down', 'home', 'end', 'pageup', 'pagedown', 'insert', 'delete'):
+            return event.is_keypad is not True
+        return event.is_keypad is not True
+
+
+def load_hotkey_bindings(config_path):
+    """Read hotkeys.ini, creating a commented default file if it does not exist."""
+    if not os.path.exists(config_path):
+        try:
+            with open(config_path, 'w', encoding='utf-8') as f:
+                f.write(HOTKEYS_INI_TEMPLATE)
+            print(f"Created default hotkeys config: {config_path}")
+        except Exception as e:
+            print(f"Could not create hotkeys config ({e}), using defaults")
+            config_path = None
+
+    raw = dict(DEFAULT_HOTKEYS)
+    if config_path and os.path.exists(config_path):
+        parser = configparser.ConfigParser()
+        try:
+            parser.read(config_path, encoding='utf-8')
+            if parser.has_section('hotkeys'):
+                for action in DEFAULT_HOTKEYS:
+                    if parser.has_option('hotkeys', action):
+                        raw[action] = parser.get('hotkeys', action)
+        except Exception as e:
+            print(f"Error reading hotkeys config: {e}")
+            raw = dict(DEFAULT_HOTKEYS)
+
+    bindings = []
+    for action, hotkey_string in raw.items():
+        parsed = parse_hotkey_string(hotkey_string)
+        if parsed is None:
+            print(f"Hotkey {action}: disabled")
+            continue
+        modifiers, key = parsed
+        binding = HotkeyBinding(modifiers, key)
+        bindings.append((action, binding))
+        print(f"Hotkey {action}: {binding.display}")
+    return bindings
 
 
 class VoiceMeeterTray:
@@ -56,7 +268,10 @@ class VoiceMeeterTray:
         self.running = True
         self.icon_theme = ""  # "" for regular icons, "1" for white icons
         self.settings_file = get_settings_path()
+        self.hotkeys_file = get_hotkeys_path()
+        self.hotkeys = []
         self.load_settings()
+        self.load_hotkeys()
         
     def load_settings(self):
         """Load settings from JSON file"""
@@ -83,6 +298,20 @@ class VoiceMeeterTray:
             print(f"Settings saved to: {self.settings_file}")
         except Exception as e:
             print(f"Error saving settings: {e}")
+
+    def load_hotkeys(self):
+        """Load keyboard shortcuts from hotkeys.ini"""
+        print(f"Loading hotkeys from: {self.hotkeys_file}")
+        self.hotkeys = load_hotkey_bindings(self.hotkeys_file)
+
+    def open_hotkeys_config(self, item=None):
+        """Open the hotkeys.ini file in the default editor"""
+        if not os.path.exists(self.hotkeys_file):
+            load_hotkey_bindings(self.hotkeys_file)
+        try:
+            os.startfile(self.hotkeys_file)
+        except Exception as e:
+            print(f"Could not open hotkeys config: {e}")
 
     def create_icon_image(self, muted=False):
         """Create a context-aware icon using custom PNG files"""
@@ -246,6 +475,7 @@ class VoiceMeeterTray:
                 pystray.MenuItem("White Icons", lambda item: self.set_icon_theme("1"), checked=lambda item: self.icon_theme == "1"),
             )),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Edit hotkeys...", self.open_hotkeys_config),
             pystray.MenuItem("Exit", self.quit_application)
         )
 
@@ -268,43 +498,33 @@ class VoiceMeeterTray:
                     pass
             time.sleep(0.5)  # Update every 500ms
 
-    def setup_numpad_hotkeys(self):
-        """Set up numpad-specific hotkeys using scan codes"""
+    def run_hotkey_action(self, action):
+        """Dispatch a named action from the hotkeys config"""
+        if action == 'toggle_mute':
+            self.toggle_mute()
+        elif action == 'toggle_a1':
+            self.toggle_bus('A1')
+        elif action == 'toggle_a2':
+            self.toggle_bus('A2')
+        elif action == 'gain_down':
+            self.change_gain(-2.0)
+        elif action == 'gain_up':
+            self.change_gain(2.0)
+        else:
+            print(f"Unknown hotkey action: {action}")
+            return
+        print(f"Hotkey: {action}")
+
+    def setup_hotkeys(self):
+        """Listen for configured shortcuts. Numpad bindings ignore arrow keys."""
         def on_key_event(event):
-            # Only process key down events
             if event.event_type != keyboard.KEY_DOWN:
                 return
-            
-            # Check if Alt is pressed
-            if not keyboard.is_pressed('alt'):
-                return
-            
-            # Check if it's a numpad key we care about
-            if event.scan_code in NUMPAD_SCAN_CODES:
-                numpad_key = NUMPAD_SCAN_CODES[event.scan_code]
-                
-                if numpad_key == '0':
-                    self.toggle_mute()
-                    print("Numpad hotkey: Alt+Numpad 0 - Toggle Mute")
-                    return False  # Suppress the event
-                elif numpad_key == '1':
-                    self.toggle_bus('A1')
-                    print("Numpad hotkey: Alt+Numpad 1 - Toggle A1")
-                    return False  # Suppress the event
-                elif numpad_key == '2':
-                    self.toggle_bus('A2')
-                    print("Numpad hotkey: Alt+Numpad 2 - Toggle A2")
-                    return False  # Suppress the event
-                elif numpad_key == '3':
-                    self.change_gain(-2.0)
-                    print("Numpad hotkey: Alt+Numpad 3 - Decrease Gain")
-                    return False  # Suppress the event
-                elif numpad_key == '6':
-                    self.change_gain(2.0)
-                    print("Numpad hotkey: Alt+Numpad 6 - Increase Gain")
-                    return False  # Suppress the event
-        
-        # Hook into keyboard events with suppression enabled
+            for action, binding in self.hotkeys:
+                if binding.matches(event):
+                    self.run_hotkey_action(action)
+                    return
+
         keyboard.hook(on_key_event, suppress=False)
 
     def run(self):
@@ -320,8 +540,7 @@ class VoiceMeeterTray:
             print(f"  A2: {vm.strip[STRIP_INDEX].A2}")
             print(f"  Gain: {vm.strip[STRIP_INDEX].gain:.1f}dB")
             
-            # Set up numpad-specific hotkeys using scan codes
-            self.setup_numpad_hotkeys()
+            self.setup_hotkeys()
 
             # Create tray icon using MenuItem with default=True for left-click
             initial_icon = self.create_icon_image(self.is_muted())
@@ -337,9 +556,9 @@ class VoiceMeeterTray:
             update_thread.start()
             
             print("VoiceMeeter Tray Controller started!")
-            print("Hotkeys: Alt+Numpad 0/1/2/3/6 (numpad keys only)")
+            print(f"Hotkeys file: {self.hotkeys_file}")
             print("Left-click tray icon to toggle Bus A2")
-            print("Right-click for menu")
+            print("Right-click for menu (Edit hotkeys...)")
             
             # Run the tray icon (this blocks)
             self.icon.run()
