@@ -1,4 +1,4 @@
 /dist
 /build
 /.venv
-vb-volume.spec
+__pycache__/
